@@ -227,14 +227,44 @@ def load_into_duckdb(
 ) -> None:
     db_path = str(db_path)
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    if Path(db_path).exists():
-        Path(db_path).unlink()
 
     con = duckdb.connect(db_path)
     con.install_extension("spatial")
     con.load_extension("spatial")
 
-    # ---- schema ----
+    # Decide whether we're creating fresh or appending. The schema check is
+    # "does the `pages` table already exist?" — if yes, append a new page row
+    # plus its features/labels; if no, create the schema and start at id=1.
+    existing_pages = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables "
+        "WHERE table_name = 'pages'"
+    ).fetchone()[0]
+    appending = existing_pages > 0
+
+    if appending:
+        # Re-ingesting the same PDF? Drop its old page first so we don't end up
+        # with two copies of the same forest. Identified by pdf_path basename
+        # so a path-style change ('maps/x.pdf' vs 'x.pdf') doesn't fool us.
+        from pathlib import Path as _P
+        basename = _P(inv.pdf_path).name
+        prior = con.execute(
+            "SELECT id FROM pages WHERE pdf_path LIKE ?",
+            [f"%{basename}"],
+        ).fetchall()
+        for (pid,) in prior:
+            con.execute("DELETE FROM features WHERE page_id = ?", [pid])
+            con.execute("DELETE FROM labels   WHERE page_id = ?", [pid])
+            con.execute("DELETE FROM pages    WHERE id = ?",       [pid])
+
+        next_page_id = (con.execute("SELECT COALESCE(MAX(id),0) FROM pages").fetchone()[0]) + 1
+        next_feature_id = (con.execute("SELECT COALESCE(MAX(id),0) FROM features").fetchone()[0]) + 1
+        next_label_id = (con.execute("SELECT COALESCE(MAX(id),0) FROM labels").fetchone()[0]) + 1
+    else:
+        next_page_id = 1
+        next_feature_id = 1
+        next_label_id = 1
+
+    # ---- schema (only on first load) ----
     # `geom`     is the canonical WGS84 lon/lat geometry as DuckDB native GEOMETRY.
     # `geom_utm` is the same shape pre-projected to EPSG:26915 (UTM 15N meters).
     #            Distance / containment queries run against this so we don't
@@ -243,67 +273,62 @@ def load_into_duckdb(
     #
     # DuckDB's spatial extension supports R-Tree indexes on GEOMETRY columns;
     # they accelerate ST_Distance / ST_Within / ST_Intersects predicates.
-    con.execute(
-        """
-        CREATE TABLE pages (
-            id INTEGER PRIMARY KEY,
-            pdf_path TEXT,
-            forest_name TEXT,
-            publish_date TEXT,
-            page_width DOUBLE,
-            page_height DOUBLE,
-            main_epsg INTEGER,
-            affine_a DOUBLE, affine_b DOUBLE, affine_c DOUBLE,
-            affine_d DOUBLE, affine_e DOUBLE, affine_f DOUBLE,
-            wgs84_minlon DOUBLE, wgs84_minlat DOUBLE,
-            wgs84_maxlon DOUBLE, wgs84_maxlat DOUBLE
-        );
+    if not appending:
+        con.execute(
+            """
+            CREATE TABLE pages (
+                id INTEGER PRIMARY KEY,
+                pdf_path TEXT,
+                forest_name TEXT,
+                publish_date TEXT,
+                page_width DOUBLE,
+                page_height DOUBLE,
+                main_epsg INTEGER,
+                affine_a DOUBLE, affine_b DOUBLE, affine_c DOUBLE,
+                affine_d DOUBLE, affine_e DOUBLE, affine_f DOUBLE,
+                wgs84_minlon DOUBLE, wgs84_minlat DOUBLE,
+                wgs84_maxlon DOUBLE, wgs84_maxlat DOUBLE
+            );
 
-        CREATE TABLE features (
-            id INTEGER PRIMARY KEY,
-            page_id INTEGER REFERENCES pages(id),
-            kind TEXT,
-            subkind TEXT,
-            name TEXT,
-            road_number TEXT,
-            vehicle_class TEXT,
-            surface_class TEXT,
-            on_nfs_land BOOLEAN,
-            in_wilderness BOOLEAN,
-            label_confidence_m DOUBLE,
-            source_layer TEXT,
-            geom_wkt TEXT,
-            geom GEOMETRY,
-            geom_utm GEOMETRY,
-            -- Simplified UTM geometry, ~5m tolerance. Big lake polygons like
-            -- Birch (10k+ vertices) become ~hundreds of vertices, which makes
-            -- distance queries 5-10x faster while only losing fine shoreline
-            -- detail that doesn't matter at typical camping-query scales.
-            geom_utm_simple GEOMETRY,
-            -- Cached centroid in UTM, used as the "anchor" for fast R-Tree
-            -- pre-filtering with ST_DWithin.
-            centroid_utm GEOMETRY
-        );
+            CREATE TABLE features (
+                id INTEGER PRIMARY KEY,
+                page_id INTEGER REFERENCES pages(id),
+                kind TEXT,
+                subkind TEXT,
+                name TEXT,
+                road_number TEXT,
+                vehicle_class TEXT,
+                surface_class TEXT,
+                on_nfs_land BOOLEAN,
+                in_wilderness BOOLEAN,
+                label_confidence_m DOUBLE,
+                source_layer TEXT,
+                geom_wkt TEXT,
+                geom GEOMETRY,
+                geom_utm GEOMETRY,
+                geom_utm_simple GEOMETRY,
+                centroid_utm GEOMETRY
+            );
 
-        CREATE TABLE labels (
-            id INTEGER PRIMARY KEY,
-            page_id INTEGER REFERENCES pages(id),
-            text TEXT,
-            kind TEXT,
-            font_size DOUBLE,
-            word_count INTEGER,
-            geom_wkt TEXT,
-            geom GEOMETRY,
-            geom_utm GEOMETRY
-        );
+            CREATE TABLE labels (
+                id INTEGER PRIMARY KEY,
+                page_id INTEGER REFERENCES pages(id),
+                text TEXT,
+                kind TEXT,
+                font_size DOUBLE,
+                word_count INTEGER,
+                geom_wkt TEXT,
+                geom GEOMETRY,
+                geom_utm GEOMETRY
+            );
 
-        CREATE INDEX idx_features_kind     ON features(kind);
-        CREATE INDEX idx_features_subkind  ON features(subkind);
-        CREATE INDEX idx_features_road_num ON features(road_number);
-        CREATE INDEX idx_features_vehicle  ON features(vehicle_class);
-        CREATE INDEX idx_features_name     ON features(name);
-        """
-    )
+            CREATE INDEX idx_features_kind     ON features(kind);
+            CREATE INDEX idx_features_subkind  ON features(subkind);
+            CREATE INDEX idx_features_road_num ON features(road_number);
+            CREATE INDEX idx_features_vehicle  ON features(vehicle_class);
+            CREATE INDEX idx_features_name     ON features(name);
+            """
+        )
 
     # ---- pages row ----
     vp = inv.viewports[inv.main_viewport_index]
@@ -313,12 +338,13 @@ def load_into_duckdb(
     con.execute(
         """
         INSERT INTO pages VALUES (
-            1, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?
         );
         """,
         [
+            next_page_id,
             inv.pdf_path, forest_name, publish_date,
             inv.page_width, inv.page_height, inv.main_epsg,
             a, b, c, d, e, f_,
@@ -333,7 +359,7 @@ def load_into_duckdb(
 
     feature_rows = []
     rows_skipped = 0
-    next_id = 1
+    next_id = next_feature_id
     for f, a_dict, nfs, wild in zip(feats, attrs, on_nfs, in_wild):
         wkt = _wkt_for_feature(f)
         if wkt is None:
@@ -343,7 +369,7 @@ def load_into_duckdb(
         feature_rows.append(
             {
                 "id": next_id,
-                "page_id": 1,
+                "page_id": next_page_id,
                 "kind": f.kind,
                 "subkind": f.subkind,
                 "name": a_dict.get("name"),
@@ -372,7 +398,7 @@ def load_into_duckdb(
             feature_rows.append(
                 {
                     "id": next_id,
-                    "page_id": 1,
+                    "page_id": next_page_id,
                     "kind": "rec_site",
                     "subkind": s.subkind,
                     "name": None,
@@ -424,12 +450,12 @@ def load_into_duckdb(
 
     # ---- labels rows: bulk insert similarly ----
     label_rows = []
-    for idx, lab in enumerate(match_result.geo_labels, start=1):
+    for idx, lab in enumerate(match_result.geo_labels):
         wkt = Point(lab.wgs84_xy).wkt
         label_rows.append(
             {
-                "id": idx,
-                "page_id": 1,
+                "id": next_label_id + idx,
+                "page_id": next_page_id,
                 "text": lab.text,
                 "kind": lab.kind,
                 "font_size": lab.font_size,
@@ -453,16 +479,17 @@ def load_into_duckdb(
     )
     con.unregister("df_labels")
 
-    # ---- R-Tree indexes on the projected geometry columns. Queries that filter
-    # by distance / containment in meters will hit these; queries in WGS84
-    # degrees would need a separate index on `geom`, which we skip for the POC.
-    con.execute("CREATE INDEX rtree_features_utm     ON features USING RTREE (geom_utm)")
-    con.execute("CREATE INDEX rtree_features_simple  ON features USING RTREE (geom_utm_simple)")
-    con.execute("CREATE INDEX rtree_features_centroid ON features USING RTREE (centroid_utm)")
-    con.execute("CREATE INDEX rtree_labels_utm       ON labels   USING RTREE (geom_utm)")
+    # ---- R-Tree indexes on the projected geometry columns. Only created on
+    # first load; on append the existing indexes are extended automatically.
+    if not appending:
+        con.execute("CREATE INDEX rtree_features_utm      ON features USING RTREE (geom_utm)")
+        con.execute("CREATE INDEX rtree_features_simple   ON features USING RTREE (geom_utm_simple)")
+        con.execute("CREATE INDEX rtree_features_centroid ON features USING RTREE (centroid_utm)")
+        con.execute("CREATE INDEX rtree_labels_utm        ON labels   USING RTREE (geom_utm)")
 
     con.close()
-    print(f"Wrote {db_path}")
+    action = "Appended to" if appending else "Wrote"
+    print(f"{action} {db_path} (page_id={next_page_id})")
     print(
         f"  features inserted: {len(feature_rows):,}  "
         f"skipped (no geometry): {rows_skipped:,}"
@@ -474,7 +501,7 @@ def main(argv: list[str]) -> int:
         print("Usage: python -m ingest.load <path-to-geopdf> [output.duckdb]", file=sys.stderr)
         return 2
     pdf_path = argv[1]
-    db_path = argv[2] if len(argv) == 3 else "data/features.duckdb"
+    db_path = argv[2] if len(argv) == 3 else "data/mvum.duckdb"
     inv = build_inventory(pdf_path)
     feats = extract_features(inv)
     labs = extract_labels(inv)

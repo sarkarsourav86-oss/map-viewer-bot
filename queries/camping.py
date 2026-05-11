@@ -23,7 +23,7 @@ import duckdb
 HWY_PROXY_SUBKIND = "other_public_road"
 
 
-def open_db(db_path: str = "data/features.duckdb") -> duckdb.DuckDBPyConnection:
+def open_db(db_path: str = "data/mvum.duckdb") -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(db_path, read_only=True)
     con.load_extension("spatial")
     con.execute("SET enable_progress_bar = false")
@@ -31,7 +31,13 @@ def open_db(db_path: str = "data/features.duckdb") -> duckdb.DuckDBPyConnection:
 
 
 def find_lake_id(con, name_substring: str) -> int | None:
-    """Resolve a name fragment (e.g. 'Birch') to one lake feature id."""
+    """Resolve a name fragment (e.g. 'Birch') to one lake feature id.
+
+    With multiple MVUMs in the same DB, two forests can legitimately have lakes
+    of the same name (e.g. 'Lost Lake' is common). We pick the largest match;
+    callers that need disambiguation should look up the page_id from the
+    returned row and tell the user which forest answered.
+    """
     row = con.execute(
         """
         SELECT id, name,
@@ -70,13 +76,16 @@ def camping_near_lake(
         meter, capped at 2 km of buffer-resident length).
     """
     wilderness_clause = "" if include_in_bwca else "AND f.in_wilderness = FALSE"
+    # Constrain candidates to the same MVUM page as the lake. Without this, a
+    # multi-PDF DB where two forests overlap geographically could mix roads
+    # from the wrong forest into the result.
     rows = con.execute(
         f"""
 WITH lake AS (
   -- Use the precomputed simplified geometry for the buffer/distance source.
   -- For a 10k-point lake polygon, this drops the buffer cost from ~10s to ~1s
   -- and gives shoreline distances within a meter of the exact answer.
-  SELECT geom_utm_simple AS g, centroid_utm AS c,
+  SELECT geom_utm_simple AS g, centroid_utm AS c, page_id,
          ST_Buffer(geom_utm_simple, {near_buf_m}) AS buf
   FROM features WHERE id = ?
 ),
@@ -85,6 +94,7 @@ near AS (
          ST_Length(f.geom_utm_simple) AS length_m
   FROM features f, lake l
   WHERE f.kind = 'road' AND f.road_number IS NOT NULL
+    AND f.page_id = l.page_id
     AND f.vehicle_class IN ('all_vehicles','highway_legal','public','short_route')
     AND f.on_nfs_land = TRUE {wilderness_clause}
     AND ST_DWithin(f.centroid_utm, l.c, {max_search_m})
@@ -129,7 +139,7 @@ def main(argv: list[str]) -> int:
         print("Usage: python -m queries.camping <lake_name> [--db <path>]", file=sys.stderr)
         return 2
     args = list(argv[1:])
-    db_path = "data/features.duckdb"
+    db_path = "data/mvum.duckdb"
     if "--db" in args:
         i = args.index("--db")
         db_path = args[i + 1]
@@ -141,8 +151,13 @@ def main(argv: list[str]) -> int:
         print(f"No lake matching {name!r}", file=sys.stderr)
         return 1
     cands = camping_near_lake(con, lake_id)
-    name_row = con.execute("SELECT name FROM features WHERE id = ?", [lake_id]).fetchone()
-    print(f"Lake: {name_row[0]!r} (id={lake_id})")
+    info = con.execute(
+        "SELECT f.name, p.forest_name FROM features f "
+        "JOIN pages p ON f.page_id = p.id WHERE f.id = ?",
+        [lake_id],
+    ).fetchone()
+    print(f"Lake: {info[0]!r} (id={lake_id})")
+    print(f"Source MVUM: {info[1]}")
     print()
     print(f"{'#':>2} {'road':<8} {'class':<14} {'total_len':>9} {'lake_m':>7} {'near_len':>9} {'score':>7}")
     for i, c in enumerate(cands, 1):
