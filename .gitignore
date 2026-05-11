@@ -1,0 +1,29 @@
+# ===== source data (download separately, see maps/README.md) =====
+maps/*.pdf
+
+# ===== generated artifacts =====
+data/
+
+# ===== test snapshots (the baseline.py tool stays in tests/; the outputs don't) =====
+tests/baseline_*.txt
+
+# ===== personal / draft content =====
+linkedin_post.md
+
+# ===== Claude Code session state =====
+.claude/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+
+# ===== editors / OS =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
